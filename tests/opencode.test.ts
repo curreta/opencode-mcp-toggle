@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -142,6 +142,54 @@ test("listFromInstance: falls back to the v1 flat map", async () => {
   } finally {
     await fake.close();
   }
+});
+
+test("shared service verifies the CLI listener once and routes list and toggle to the project", {
+  skip: process.platform !== "linux",
+}, async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "mcp-cli-"));
+  const previous = process.env.PATH;
+  t.after(() => {
+    if (previous === undefined) delete process.env.PATH;
+    else process.env.PATH = previous;
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const log = join(dir, "requests");
+  writeFileSync(join(dir, "opencode"), `#!${process.execPath}
+const args = process.argv.slice(2);
+require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(args) + "\\n");
+if (args[2] === "/api/info") {
+  console.log(JSON.stringify({pid: 123, urls: ["http://127.0.0.1:9876"]}));
+} else if (args[2].includes("fail")) {
+  console.error("private stderr");
+  process.exit(1);
+} else if (args[1] === "get") {
+  console.log(JSON.stringify({data: [{name: "a/b", status: {status: "failed", error: "offline"}}]}));
+}
+`, { mode: 0o700 });
+  process.env.PATH = dir;
+  const target = { ...instance(9876), pid: 123, service: {} };
+  const project = "/private project/&///";
+  const query = "?location%5Bdirectory%5D=%2Fprivate%20project%2F%26";
+  await assert.rejects(listFromInstance({ ...target, pid: 124 }), /PID and port/);
+  await assert.rejects(postToggle({ ...target, port: 9877 }, "v2", project, "a/b", true), /PID and port/);
+  const result = await listFromInstance(target, project);
+  assert.deepEqual(result, {
+    version: "v2",
+    servers: [{ name: "a/b", status: "failed", error: "offline", configEnabled: null }],
+  });
+  await postToggle(target, "v2", project, "a/b", false);
+  assert.deepEqual(readFileSync(log, "utf8").trim().split("\n").map((line) => JSON.parse(line)), [
+    ["api", "get", "/api/info"],
+    ["api", "get", `/api/mcp${query}`],
+    ["api", "post", `/api/experimental/mcp/a%2Fb/disconnect${query}`],
+  ]);
+  await assert.rejects(listFromInstance(target, "/private/fail"), {
+    message: "opencode api get /api/mcp failed",
+  });
+  await assert.rejects(postToggle(target, "v2", project, "fail", true), {
+    message: "opencode api post /api/experimental/mcp/fail/connect failed",
+  });
 });
 
 test("postToggle hits the v2 experimental route with the action", async () => {

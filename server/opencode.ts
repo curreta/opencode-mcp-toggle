@@ -26,6 +26,8 @@ export interface Instance {
   cwd: string | null;
   /** True for `opencode serve --port 0`, the runtime Paseo v2 spawns per agent. */
   ephemeral: boolean;
+  /** Shared by all --service listeners for one discovery cache generation. */
+  service?: { info?: Promise<unknown> };
   version: ApiVersion | null;
 }
 
@@ -133,6 +135,7 @@ function listeningPorts(pid: number): number[] {
 function scanProc(): Instance[] {
   if (process.platform !== "linux") return [];
   const instances: Instance[] = [];
+  const service = {};
   let entries: string[];
   try {
     entries = readdirSync("/proc");
@@ -161,6 +164,7 @@ function scanProc(): Instance[] {
         agentId: env.PASEO_AGENT_ID ?? null,
         cwd: readCwd(pid),
         ephemeral: portArg === 0,
+        service: tokens.includes("--service") ? service : undefined,
         version: null,
       });
     }
@@ -254,13 +258,47 @@ export function normalizeV2Error(status: unknown): string | undefined {
   return typeof error === "string" && error ? error : undefined;
 }
 
+class ServiceError extends Error {}
+
+async function cliApi(method: "get" | "post", path: string, timeout = LIST_TIMEOUT_MS): Promise<unknown> {
+  try {
+    const { stdout } = await execFileAsync("opencode", ["api", method, path], {
+      timeout,
+      maxBuffer: 4 * 1024 * 1024,
+      killSignal: "SIGKILL",
+    });
+    if (method === "post" && !stdout.trim()) return {};
+    return JSON.parse(stdout);
+  } catch (error) {
+    // execFile errors include the entire command and potentially sensitive stderr.
+    const reason = isRecord(error) && error.code === "ENOENT" ? "not found on PATH"
+      : isRecord(error) && error.killed ? "timed out or exceeded output limit"
+      : error instanceof SyntaxError ? "returned invalid JSON" : "failed";
+    throw new ServiceError(`opencode api ${method} ${path.split("?")[0]} ${reason}`);
+  }
+}
+
+async function verifyService(instance: Instance): Promise<void> {
+  if (!instance.service) return;
+  const info = await (instance.service.info ??= cliApi("get", "/api/info"));
+  if (!isRecord(info) || !instance.pid || info.pid !== instance.pid ||
+      !Array.isArray(info.urls) || !info.urls.includes(`http://127.0.0.1:${instance.port}`)) {
+    throw new ServiceError("opencode api /api/info did not match the discovered service PID and port");
+  }
+}
+
+async function getApi(instance: Instance, path: string, timeout = LIST_TIMEOUT_MS): Promise<unknown> {
+  if (instance.service) {
+    await verifyService(instance);
+    return cliApi("get", path, timeout);
+  }
+  return fetchJson(`http://127.0.0.1:${instance.port}${path}`, { headers: authHeaders(instance) }, timeout);
+}
+
 /** GET /api/mcp (v2) — `{ location, data: [{ name, status: { status } }] }`. */
 async function listV2(instance: Instance, directory?: string): Promise<McpServer[] | null> {
   try {
-    const body = (await fetchJson(
-      `http://127.0.0.1:${instance.port}/api/mcp${locationQuery(directory)}`,
-      { headers: authHeaders(instance) },
-    )) as { data?: unknown };
+    const body = (await getApi(instance, `/api/mcp${locationQuery(directory)}`)) as { data?: unknown };
     if (!body || !Array.isArray(body.data)) return null;
     const servers: McpServer[] = [];
     for (const raw of body.data) {
@@ -275,7 +313,8 @@ async function listV2(instance: Instance, directory?: string): Promise<McpServer
       });
     }
     return servers;
-  } catch {
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
     return null;
   }
 }
@@ -306,6 +345,7 @@ export async function listFromInstance(instance: Instance, directory?: string): 
     instance.version = "v2";
     return { version: "v2", servers: v2 };
   }
+  if (instance.service) throw new ServiceError("Unexpected opencode api /api/mcp response");
   const v1 = await listV1(instance, directory);
   if (v1) {
     instance.version = "v1";
@@ -322,7 +362,7 @@ async function ownsSession(instance: Instance, sessionId: string): Promise<boole
       : [`/api/session/${encodeURIComponent(sessionId)}`, `/session/${encodeURIComponent(sessionId)}`];
   for (const path of paths) {
     try {
-      await fetchJson(`http://127.0.0.1:${instance.port}${path}`, { headers: authHeaders(instance) }, PROBE_TIMEOUT_MS);
+      await getApi(instance, path, PROBE_TIMEOUT_MS);
       return true;
     } catch {
       // wrong version or wrong instance — try the next path
@@ -345,10 +385,17 @@ interface Target {
 async function resolveTarget(directory?: string, sessionId?: string): Promise<Target | null> {
   const instances = await discoverInstances();
   const listed: Target[] = [];
+  let failure: ServiceError | undefined;
   for (const instance of instances) {
-    const result = await listFromInstance(instance, directory);
-    if (result) listed.push({ instance, version: result.version, servers: result.servers });
+    try {
+      const result = await listFromInstance(instance, directory);
+      if (result) listed.push({ instance, version: result.version, servers: result.servers });
+    } catch (error) {
+      if (!(error instanceof ServiceError)) throw error;
+      failure ??= error;
+    }
   }
+  if (!listed.length && failure) throw failure;
   if (listed.length === 0) return null;
   if (listed.length === 1) return listed[0];
 
@@ -390,6 +437,11 @@ export async function postToggle(
     version === "v2"
       ? `/api/experimental/mcp/${encodeURIComponent(name)}/${action}${locationQuery(directory)}`
       : `/mcp/${encodeURIComponent(name)}/${action}${directoryQuery(directory)}`;
+  if (instance.service) {
+    await verifyService(instance);
+    await cliApi("post", path, ACTION_TIMEOUT_MS);
+    return;
+  }
   await fetchJson(
     `http://127.0.0.1:${instance.port}${path}`,
     {
